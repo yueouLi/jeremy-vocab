@@ -171,6 +171,54 @@
     font-family: inherit;
     color: #888;
   }
+
+  .viz-section {
+    width: 100%;
+    max-width: 520px;
+    margin-top: 1.5rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+  .viz-legend {
+    display: flex;
+    gap: 1.2rem;
+    font-size: 0.68rem;
+    color: #666;
+    align-items: center;
+  }
+  .legend-item { display: flex; align-items: center; gap: 0.45rem; }
+  .legend-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
+  .viz-wrap {
+    background: #0d0d0d;
+    border: 1px solid #1e1e1e;
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  .viz-wrap canvas {
+    display: block;
+    width: 100%;
+    height: 100px;
+  }
+  .viz-wrap canvas.pitch-c { height: 108px; }
+  .viz-rec-row {
+    display: flex;
+    gap: 0.5rem;
+  }
+  .rec-btn {
+    flex: 1;
+    background: #1a1a1a;
+    border: 1px solid #2a2a2a;
+    border-radius: 6px;
+    padding: 0.4rem 0.5rem;
+    color: #888;
+    font-size: 0.78rem;
+    cursor: pointer;
+    transition: background 0.15s;
+  }
+  .rec-btn:hover:not(:disabled) { background: #222; color: #fff; }
+  .rec-btn:disabled { opacity: 0.3; cursor: default; }
+  .rec-btn.recording { background: #2a0f0f; border-color: #733; color: #f88; }
 </style>
 </head>
 <body>
@@ -200,6 +248,30 @@
 
 <div style="margin-top:1.5rem; color:#444; font-size:0.75rem;">
   <kbd>Space</kbd> 播放 &nbsp; <kbd>→</kbd> 下一个 &nbsp; <kbd>←</kbd> 上一个 &nbsp; <kbd>Enter</kbd> 翻牌
+</div>
+
+<div class="viz-section">
+  <div class="viz-legend">
+    <span class="legend-item">
+      <span class="legend-dot" style="background:#3d9f7f"></span>Jeremy
+    </span>
+    <span class="legend-item">
+      <span class="legend-dot" style="background:#5599ff"></span>You
+    </span>
+    <span style="color:#444;margin-left:auto;font-size:0.63rem;">波形=音量起伏 &nbsp;|&nbsp; 音调=声音高低</span>
+  </div>
+  <div id="analysisResult" style="display:none;background:#111;border:1px solid #222;border-radius:8px;padding:0.75rem 1rem;font-size:0.8rem;line-height:1.8;"></div>
+  <div class="viz-wrap">
+    <canvas id="waveCanvas"></canvas>
+  </div>
+  <div class="viz-wrap">
+    <canvas id="pitchCanvas" class="pitch-c"></canvas>
+  </div>
+  <div id="recStatus" style="font-size:0.72rem;color:#555;min-height:1.2em;text-align:center;"></div>
+  <div class="viz-rec-row">
+    <button id="recordBtn" class="rec-btn" onclick="toggleRecord()">⏺ Rec</button>
+    <button id="playYoursBtn" class="rec-btn" onclick="playYours()" disabled>▶ Playback</button>
+  </div>
 </div>
 
 <audio id="audio"></audio>
@@ -244,6 +316,8 @@ function showCard() {
 
   // Auto-play on new card
   if (hasAudio) setTimeout(playAudio, 300);
+
+  requestAnimationFrame(() => loadJeremyViz());
 }
 
 function revealCard() {
@@ -255,6 +329,7 @@ function revealCard() {
 }
 
 function playAudio() {
+  if (vizAudioCtx) vizAudioCtx.resume();
   const c = cards[current];
   if (!c.audio) return;
   const audio = document.getElementById('audio');
@@ -267,6 +342,7 @@ function playAudio() {
     btn.classList.remove('playing');
     btn.textContent = '▶';
   };
+  startPlayheadAnim();
 }
 
 function nextCard() {
@@ -289,6 +365,324 @@ document.addEventListener('keydown', e => {
   else if (e.key === ' ') { e.preventDefault(); playAudio(); }
   else if (e.key === 'Enter') revealCard();
 });
+
+// ── Visualization ──────────────────────────────────────────────
+let vizAudioCtx = null;
+function getVizCtx() {
+  if (!vizAudioCtx) vizAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  return vizAudioCtx;
+}
+
+let jeremyBuf = null, yourBuf = null, jeremyPitches = null, yourPitches = null;
+let animFrame = null, liveAnimFrame = null;
+
+function resizeCanvas(canvas) {
+  const w = canvas.offsetWidth, h = canvas.offsetHeight;
+  canvas.width  = w > 10 ? w : 520;
+  canvas.height = h > 10 ? h : 100;
+}
+
+function drawWaveBuf(ctx, buffer, color, alpha, W, H) {
+  const data = buffer.getChannelData(0);
+  const step = Math.ceil(data.length / W);
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  for (let x = 0; x < W; x++) {
+    let lo = 1, hi = -1;
+    for (let s = x * step, e = Math.min(s + step, data.length); s < e; s++) {
+      if (data[s] < lo) lo = data[s];
+      if (data[s] > hi) hi = data[s];
+    }
+    const cy = H / 2;
+    ctx.moveTo(x + 0.5, cy + lo * cy * 0.92);
+    ctx.lineTo(x + 0.5, cy + hi * cy * 0.92);
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+function redrawWave(playheadX) {
+  const canvas = document.getElementById('waveCanvas');
+  resizeCanvas(canvas);
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+  ctx.strokeStyle = '#1a1a1a'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(0, H / 2); ctx.lineTo(W, H / 2); ctx.stroke();
+  if (jeremyBuf) drawWaveBuf(ctx, jeremyBuf, '#3d9f7f', yourBuf ? 0.5 : 0.9, W, H);
+  if (yourBuf)   drawWaveBuf(ctx, yourBuf,   '#5599ff', 0.85, W, H);
+  if (playheadX != null) {
+    ctx.strokeStyle = 'rgba(255,255,255,0.45)'; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(playheadX, 0); ctx.lineTo(playheadX, H); ctx.stroke();
+  }
+}
+
+function computePitch(buffer) {
+  const data = buffer.getChannelData(0);
+  const sr = buffer.sampleRate;
+  const frameSize = 1024, hopSize = 256;
+  const minLag = Math.round(sr / 450), maxLag = Math.round(sr / 60);
+  const pitches = [];
+  for (let start = 0; start + frameSize <= data.length; start += hopSize) {
+    let rms = 0;
+    for (let i = 0; i < frameSize; i++) rms += data[start + i] ** 2;
+    if (rms / frameSize < 0.0003) { pitches.push(0); continue; }
+    let best = -1, bestLag = -1;
+    for (let lag = minLag; lag <= maxLag; lag++) {
+      let corr = 0, norm = 0;
+      for (let i = 0; i < frameSize - lag; i++) {
+        corr += data[start + i] * data[start + i + lag];
+        norm += data[start + i] ** 2;
+      }
+      const r = norm > 0 ? corr / norm : 0;
+      if (r > best) { best = r; bestLag = lag; }
+    }
+    pitches.push(best > 0.3 && bestLag > 0 ? sr / bestLag : 0);
+  }
+  return pitches;
+}
+
+function drawPitchArr(ctx, pitches, color, alpha, W, H) {
+  const minHz = 60, maxHz = 400;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2.5;
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  let drawing = false;
+  ctx.beginPath();
+  for (let i = 0; i < pitches.length; i++) {
+    const x = (i / Math.max(pitches.length - 1, 1)) * W;
+    const p = pitches[i];
+    if (!p) { drawing = false; continue; }
+    const y = H - ((p - minHz) / (maxHz - minHz)) * H;
+    if (!drawing) { ctx.moveTo(x, y); drawing = true; } else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+function redrawPitch() {
+  const canvas = document.getElementById('pitchCanvas');
+  resizeCanvas(canvas);
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+  const minHz = 60, maxHz = 400;
+  ctx.lineWidth = 0.5;
+  [80, 120, 160, 200, 300].forEach(hz => {
+    const y = H - ((hz - minHz) / (maxHz - minHz)) * H;
+    ctx.strokeStyle = '#1c1c1c';
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+    ctx.fillStyle = '#333'; ctx.font = '9px sans-serif';
+    ctx.fillText(hz, 2, y - 2);
+  });
+  if (jeremyPitches) drawPitchArr(ctx, jeremyPitches, '#f0c040', yourPitches ? 0.5 : 0.9, W, H);
+  if (yourPitches)   drawPitchArr(ctx, yourPitches,   '#ff8877', 0.9, W, H);
+}
+
+function startPlayheadAnim() {
+  const audioEl = document.getElementById('audio');
+  function tick() {
+    if (audioEl.paused || audioEl.ended || !audioEl.duration) { redrawWave(); return; }
+    const x = (audioEl.currentTime / audioEl.duration) * document.getElementById('waveCanvas').width;
+    redrawWave(x);
+    animFrame = requestAnimationFrame(tick);
+  }
+  cancelAnimationFrame(animFrame);
+  animFrame = requestAnimationFrame(tick);
+}
+
+async function loadJeremyViz() {
+  jeremyBuf = null; jeremyPitches = null; yourBuf = null; yourPitches = null;
+  yourAudio = null;
+  document.getElementById('playYoursBtn').disabled = true;
+  document.getElementById('analysisResult').style.display = 'none';
+  requestAnimationFrame(() => { redrawWave(); redrawPitch(); });
+  const c = cards[current];
+  if (!c.audio) return;
+  try {
+    const resp = await fetch(c.audio);
+    const arrayBuf = await resp.arrayBuffer();
+    jeremyBuf = await getVizCtx().decodeAudioData(arrayBuf.slice(0));
+    jeremyPitches = computePitch(jeremyBuf);
+    redrawWave(); redrawPitch();
+  } catch (e) { /* file:// or network — silent */ }
+}
+
+// ── Recording ──────────────────────────────────────────────────
+let mediaRecorder = null, recordedChunks = [], yourAudio = null, isRecording = false;
+
+async function toggleRecord() {
+  if (isRecording) { mediaRecorder.stop(); return; }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    recordedChunks = [];
+    const vCtx = getVizCtx();
+    const source = vCtx.createMediaStreamSource(stream);
+    const analyser = vCtx.createAnalyser();
+    analyser.fftSize = 2048;
+    source.connect(analyser);
+    const liveData = new Uint8Array(analyser.frequencyBinCount);
+
+    const SPEECH_THRESH = 0.015;  // RMS to count as speech
+    const SILENCE_MS    = 1500;   // ms of silence → auto-stop
+    let speechStarted = false, silenceSince = null;
+
+    function setStatus(msg) {
+      document.getElementById('recStatus').textContent = msg;
+    }
+
+    function drawLive() {
+      if (!isRecording) return;
+      analyser.getByteTimeDomainData(liveData);
+
+      // RMS
+      let rms = 0;
+      for (let i = 0; i < liveData.length; i++) {
+        const v = (liveData[i] - 128) / 128;
+        rms += v * v;
+      }
+      rms = Math.sqrt(rms / liveData.length);
+
+      // VAD state machine
+      if (rms > SPEECH_THRESH) {
+        if (!speechStarted) { speechStarted = true; setStatus('● 录音中…'); }
+        silenceSince = null;
+      } else if (speechStarted) {
+        if (!silenceSince) silenceSince = Date.now();
+        const silentMs = Date.now() - silenceSince;
+        const pct = Math.min(silentMs / SILENCE_MS * 100, 100);
+        setStatus(`停止中 ${'▓'.repeat(Math.round(pct/10))}${'░'.repeat(10 - Math.round(pct/10))}`);
+        if (silentMs >= SILENCE_MS) { mediaRecorder.stop(); return; }
+      }
+
+      // Draw
+      const canvas = document.getElementById('waveCanvas');
+      resizeCanvas(canvas);
+      const ctx = canvas.getContext('2d');
+      const W = canvas.width, H = canvas.height;
+      ctx.clearRect(0, 0, W, H);
+      ctx.strokeStyle = '#1a1a1a'; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(0, H / 2); ctx.lineTo(W, H / 2); ctx.stroke();
+      if (jeremyBuf) drawWaveBuf(ctx, jeremyBuf, '#3d9f7f', 0.35, W, H);
+      ctx.save();
+      ctx.strokeStyle = '#5599ff'; ctx.lineWidth = 2; ctx.globalAlpha = 0.9;
+      ctx.beginPath();
+      const sw = W / liveData.length;
+      for (let i = 0; i < liveData.length; i++) {
+        const y = ((liveData[i] / 128) - 1) * (H / 2) + H / 2;
+        if (i === 0) ctx.moveTo(0, y); else ctx.lineTo(i * sw, y);
+      }
+      ctx.stroke(); ctx.restore();
+      liveAnimFrame = requestAnimationFrame(drawLive);
+    }
+
+    setRecording(true);
+    setStatus('等待说话…');
+    drawLive();
+    mediaRecorder = new MediaRecorder(stream);
+    mediaRecorder.ondataavailable = e => { if (e.data.size > 0) recordedChunks.push(e.data); };
+    mediaRecorder.onstop = async () => {
+      cancelAnimationFrame(liveAnimFrame);
+      stream.getTracks().forEach(t => t.stop());
+      setStatus('分析中…');
+      const blob = new Blob(recordedChunks, { type: 'audio/webm' });
+      yourAudio = new Audio(URL.createObjectURL(blob));
+      document.getElementById('playYoursBtn').disabled = false;
+      try {
+        const arrayBuf = await blob.arrayBuffer();
+        yourBuf = await getVizCtx().decodeAudioData(arrayBuf);
+        yourPitches = computePitch(yourBuf);
+        redrawWave(); redrawPitch();
+        showAnalysis();
+      } catch (e) { redrawWave(); }
+      setStatus('');
+      setRecording(false);
+    };
+    mediaRecorder.start();
+  } catch (e) { alert('Microphone permission required.'); }
+}
+
+function setRecording(val) {
+  isRecording = val;
+  const btn = document.getElementById('recordBtn');
+  btn.textContent = val ? '⏹ Stop' : '⏺ Rec';
+  btn.classList.toggle('recording', val);
+}
+
+function playYours() {
+  if (yourAudio) { yourAudio.currentTime = 0; yourAudio.play(); }
+}
+
+function resampleArr(arr, n) {
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const idx = Math.floor(i / n * arr.length);
+    out.push(arr[idx]);
+  }
+  return out;
+}
+
+function pearson(a, b) {
+  const n = a.length;
+  const ma = a.reduce((s,v) => s+v, 0) / n;
+  const mb = b.reduce((s,v) => s+v, 0) / n;
+  let num = 0, da = 0, db = 0;
+  for (let i = 0; i < n; i++) {
+    const ea = a[i]-ma, eb = b[i]-mb;
+    num += ea*eb; da += ea*ea; db += eb*eb;
+  }
+  return (da > 0 && db > 0) ? num / Math.sqrt(da * db) : 0;
+}
+
+function analyzePitch(p1, p2) {
+  const v1 = p1.filter(p => p > 0);
+  const v2 = p2.filter(p => p > 0);
+  if (v1.length < 3 || v2.length < 3) return null;
+  const avg1 = Math.round(v1.reduce((a,b) => a+b, 0) / v1.length);
+  const avg2 = Math.round(v2.reduce((a,b) => a+b, 0) / v2.length);
+  const n = Math.min(v1.length, v2.length, 60);
+  const corr = pearson(resampleArr(v1, n), resampleArr(v2, n));
+  const pct  = Math.round((corr + 1) / 2 * 100);
+  return { avg1, avg2, pct, corr };
+}
+
+function showAnalysis() {
+  const el = document.getElementById('analysisResult');
+  if (!jeremyPitches || !yourPitches) { el.style.display = 'none'; return; }
+  const r = analyzePitch(jeremyPitches, yourPitches);
+  if (!r) { el.style.display = 'none'; return; }
+
+  const diff = r.avg2 - r.avg1;
+  const diffStr = diff > 0 ? `高 ${diff} Hz` : `低 ${Math.abs(diff)} Hz`;
+  const verdict = r.pct >= 70 ? '节奏感很接近 ✓'
+                : r.pct >= 50 ? '走向有相似之处，继续练'
+                :               '音调起伏差异较大，多听几遍再试';
+
+  el.innerHTML = `
+    <div style="display:flex;gap:1.5rem;flex-wrap:wrap;margin-bottom:0.5rem;">
+      <span><span style="color:#f0c040">■</span> Jeremy 平均音高 <strong style="color:#eee">${r.avg1} Hz</strong></span>
+      <span><span style="color:#5599ff">■</span> 你的平均音高 <strong style="color:#eee">${r.avg2} Hz</strong>
+        <span style="color:#666;font-size:0.72rem">（比 Jeremy ${diffStr}，正常）</span></span>
+    </div>
+    <div style="margin-bottom:0.4rem;">
+      音调轮廓相似度
+      <span style="display:inline-block;width:120px;height:6px;background:#222;border-radius:3px;vertical-align:middle;margin:0 0.4rem;">
+        <span style="display:block;height:100%;width:${r.pct}%;background:${r.pct>=70?'#4a9':r.pct>=50?'#f0c040':'#f88'};border-radius:3px;"></span>
+      </span>
+      <strong style="color:#eee">${r.pct}%</strong>
+    </div>
+    <div style="color:#888;font-size:0.75rem;">${verdict}</div>
+    <div style="color:#444;font-size:0.7rem;margin-top:0.4rem;">
+      波形图：横轴=时间，纵轴=音量，宽的地方是重读音节 &nbsp;|&nbsp;
+      音调图：曲线越高=声音越高，起伏代表语调
+    </div>`;
+  el.style.display = 'block';
+}
 
 init();
 </script>
